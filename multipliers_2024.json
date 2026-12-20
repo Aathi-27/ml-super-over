@@ -1,0 +1,13 @@
+{
+ "multipliers": {
+  "dot": 1.8,
+  "single": 1.8,
+  "double": 1.02,
+  "four": 1.0,
+  "six": 1.0,
+  "wicket": 0.84,
+  "extra": 0.7
+ },
+ "fitted_on": "2024 season only: probabilities from a model trained on 2022-23, rule tuned on 2024 to maximise macro-F1",
+ "note": "Not fitted on the 2025 holdout and not fitted on any 2026 data."
+}
