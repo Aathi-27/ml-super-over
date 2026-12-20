@@ -33,12 +33,12 @@ legal balls before) are derived from what is present.
 
 ```bash
 # 1. what is actually in the files: schema, label share by over, drift, id signal
-python3 src/diagnose.py --train data/real/train.csv --test data/real/test.csv \
+python3 diagnose.py --train data/real/train.csv --test data/real/test.csv \
     --sample data/real/sample_submission.csv --work out/real
 
 # 2. train + predict. Repeat the same command until it prints DONE; every stage
 #    is recorded in out/real/state.json and resumes where it stopped.
-python3 src/run_real.py --train data/real/train.csv --test data/real/test.csv \
+python3 run_real.py --train data/real/train.csv --test data/real/test.csv \
     --sample data/real/sample_submission.csv --work out/real \
     --config B --total-rounds 300 --budget 100
 
@@ -50,15 +50,15 @@ The final upload was produced by exactly step 2 with `--config B`, `--total-roun
 fixed seed, fixed number of rounds, no early stopping on the final model, and the
 per-class multipliers are fitted on the validation slice only.
 
-`--config` selects one of the four settings in `src/configs.py` (A, B, C, D).
+`--config` selects one of the four settings in `configs.py` (A, B, C, D).
 `--drop-feature-groups career+form` runs the same pipeline without player-history
 features.
 
 ## What the pipeline does
 
-1. `src/diagnose.py` - schema discovery, label distribution by over, train/test
+1. `diagnose.py` - schema discovery, label distribution by over, train/test
    drift, and whether the player/team/venue columns carry signal or look random.
-2. `src/run_real.py`
+2. `run_real.py`
    - **inspect**: maps the raw headers onto a canonical schema, saves the frame,
      infers the label encoding (class names or integer codes), checks ids against
      the sample submission.
