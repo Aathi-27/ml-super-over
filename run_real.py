@@ -42,7 +42,7 @@ import evalutil as ev
 import features as F
 import schema as S
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ROOT = os.path.dirname(os.path.abspath(__file__))
 
 # feature groups for ablations: --drop-feature-groups ids,form,...
 GROUPS = {

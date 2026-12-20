@@ -31,7 +31,7 @@ import evalutil as ev
 import features as F
 import schema as S
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ROOT = os.path.dirname(os.path.abspath(__file__))
 
 # label-name synonyms the organizers might use
 NAME_SYNONYMS = {

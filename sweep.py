@@ -35,7 +35,7 @@ import prep
 from configs import CONFIGS
 from run_real import GROUPS, config_params
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ROOT = os.path.dirname(os.path.abspath(__file__))
 SWEEP = f"{ROOT}/out/sweep"
 
 
