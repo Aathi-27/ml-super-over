@@ -30,47 +30,55 @@ python3 -m pip install -r requirements.txt
 
 LightGBM 4.x, scikit-learn, pandas, pyarrow, numpy. One CPU is enough.
 
-## The uploaded submission, exactly
+## The uploaded submissions, exactly
 
-The file uploaded for this round was produced by `mso.py` with:
+Two files were uploaded for this round, and both are the output of the commands
+below run from a clean clone of this repository with only the organizers' files
+in `data/real/`. A full run takes five to ten minutes on one CPU.
+
+**A. Holdout model** (train 2022-2024, hold out 2025 to score it):
 
 ```bash
 python3 mso.py --stage features --work out/p --history-rates
 python3 mso.py --stage train --rounds 300 --chunk-rounds 80 --tag p --work out/p
 python3 mso.py --stage finalize --tag p --work out/p --multipliers-json multipliers_2024.json
 python3 mso.py --stage predict --tag p --work out/p
-# -> out/p/submission_p.csv  (30,000 rows, ids in sample_submission order)
+# -> out/p/submission_p.csv   md5 25a09b2bcda30925f6b7b509d2608947
 ```
 
-- `--stage train` is resumable: it trains in chunks and keeps the best round by
-  validation log loss. The run above used **round 220** of 300 (best round
-  1.475933 vs final 1.476702). The remaining rounds did not help.
-- `--history-rates` adds the 24 season-safe player-profile columns: **99 features**
-  in total.
-- `multipliers_2024.json` is the per-class decision rule fitted on the **2024**
-  season (from a model trained on 2022-23). It is not fitted on the 2025 holdout
-  it is scored against, and `--multipliers-json` makes the code use it as given
-  instead of tuning on the holdout.
-- Training is deterministic: fixed seed, fixed rounds, no early stopping on the
-  final model.
+**B. All-seasons model** (no holdout, every season in training):
 
-That command sequence reproduces the uploaded file byte for byte
-(md5 `4380ea888c0172a18790c1a16eb642da`, 30,000 rows).
+```bash
+python3 mso.py --stage features --work out/f --history-rates --full-train --val-season 2099
+python3 mso.py --stage train --rounds 300 --chunk-rounds 80 --tag full --work out/f
+python3 mso.py --stage finalize --tag full --work out/f --multipliers-json multipliers_2024.json
+python3 mso.py --stage predict --tag full --work out/f
+# -> out/f/submission_full.csv   md5 71f38186c1d37505fd2ae138c4b11a9f
+```
 
-On the 2025 season holdout (64,328 rows):
+Both files: 30,000 rows, ids in `sample_submission.csv` order, no missing labels,
+labels drawn only from the training label set.
+
+On the 2025 season holdout (64,328 rows, model A):
 
 | decision rule | macro-F1 |
 | --- | --- |
-| argmax, no rule | 0.3925 |
-| the 2024 multipliers from `multipliers_2024.json` | **0.4136** |
-| multipliers tuned on the holdout itself (upper bound, not usable) | 0.4140 |
+| argmax, no rule | 0.3920 |
+| the 2024 multipliers from `multipliers_2024.json` | **0.4131** |
+| multipliers tuned on the holdout itself (upper bound, not usable) | 0.4136 |
 
-Per-class F1 with the 2024 multipliers on the 2025 holdout: dot 0.584, single
-0.513, double 0.227, four 0.391, six 0.480, wicket 0.405, extra 0.295.
+Per-class F1 with the 2024 multipliers: dot 0.586, single 0.513, double 0.228,
+four 0.391, six 0.479, wicket 0.404, extra 0.290.
 
-Splitting the holdout in half, fitting the rule on one half and scoring the
-other, gives 0.4161 and 0.4112 (mean 0.4136), so the rule is worth about +0.021
-and the vector travels across seasons.
+Model B has no holdout by construction, so its score is only the public one.
+
+**Determinism, honestly.** Training is chunked because a full run does not fit in
+one short process. Each chunk continues from the saved booster, and LightGBM
+restarts its per-iteration random sampling at that boundary, so the chunk schedule
+is part of the configuration: with `--chunk-rounds 80` throughout you get the two
+files above, and a different schedule gives a model that is statistically the same
+(95% identical predictions) but not bit-identical. The commands above are the
+exact ones that produced the uploaded files.
 
 ## Why the model looks like this
 
