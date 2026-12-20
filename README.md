@@ -76,6 +76,29 @@ features.
      the checks (row count vs sample, NaN labels, duplicate ids, label values,
      class counts).
 
+
+## The model used for this dataset (mso.py)
+
+`mso.py` is written for these files specifically:
+
+```bash
+python3 mso.py --stage all --rounds 300 --budget 100   # repeat until DONE
+```
+
+Why it exists: in this competition the test file is **one random ball from each of
+30,000 different matches**, shuffled, with no `match_id`. So no feature may depend
+on neighbouring deliveries - there is no "last 6 balls", no partnership, no runs
+this over from history. Everything comes from what the row itself carries: score,
+wickets, balls remaining, target, batter/non-striker/bowler state, fielders out,
+pitch, dew, field plan, temperature, humidity, a parsed `this_over`, `prev_ball`,
+and joins to `players.csv` (career strike rate, average, economy, bowling SR, role,
+hand, style, debut season), `venues.csv` (boundary size, altitude, dew-prone) and
+`teams.csv`. Career stats matter because the 2026 season has players who never
+appear in the training seasons.
+
+Validation holds out the 2025 season rather than random matches, because the test
+season is a future one.
+
 ## Checks before an upload
 
 `rows_match_sample` true, `nan_labels` 0, `dup_ids` 0, and the emitted label

@@ -1,0 +1,357 @@
+"""ML Super Over: dataset-specific model.
+
+Written for the actual files, not a guessed schema. Two things about this dataset
+drive every choice here:
+
+  * test.csv is ONE random ball from each of 30,000 matches, shuffled, with no
+    match_id. So nothing may depend on neighbouring deliveries: no "last 6 balls",
+    no partnership, no runs-this-over-from-history. Everything is built from the
+    columns the row itself carries, plus the player/venue/team tables.
+  * test is the 2026 season and some players never appear in train, so player
+    skill comes from players.csv career stats as well as from train history.
+
+Validation holds out the latest season (2025) rather than random matches, so the
+local number means something for a future season.
+
+    python3 mso.py --stage features
+    python3 mso.py --stage train --rounds 300 --budget 100     # repeat until DONE
+    python3 mso.py --stage predict
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+import time
+
+import numpy as np
+import pandas as pd
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import chunked
+import evalutil as ev
+
+DATA = os.path.join(HERE, "data", "real")
+WORK = os.path.join(HERE, "out", "mso")
+LABELS = ["dot", "single", "double", "four", "six", "wicket", "extra"]
+PAR_RATE = 8.5
+
+
+# --------------------------------------------------------------- this_over text
+_TOKEN = re.compile(r"(wd|nb|W|[0-9]|\.)")
+
+
+def parse_this_over(s: pd.Series) -> pd.DataFrame:
+    """'1 . 4 wd W' -> balls, runs, wickets, wides, dots, boundaries."""
+    out = pd.DataFrame(index=s.index)
+    balls = runs = wkts = wides = dots = fours = sixes = 0
+    rows = []
+    for v in s.fillna("").astype(str).values:
+        toks = _TOKEN.findall(v)
+        b = len(toks)
+        r = sum(int(t) for t in toks if t.isdigit())
+        w = sum(1 for t in toks if t == "W")
+        wd = sum(1 for t in toks if t in ("wd", "nb"))
+        d = sum(1 for t in toks if t in ("0", "."))
+        f = sum(1 for t in toks if t == "4")
+        x = sum(1 for t in toks if t == "6")
+        rows.append((b, r, w, wd, d, f, x))
+    arr = np.array(rows, dtype="float32")
+    for i, c in enumerate(["ov_balls", "ov_runs", "ov_wkts", "ov_extras",
+                           "ov_dots", "ov_fours", "ov_sixes"]):
+        out[c] = arr[:, i]
+    out.loc[s.isna(), :] = np.nan     # 17% of test rows have no over so far
+    return out
+
+
+def add_features(df: pd.DataFrame, players: pd.DataFrame, venues: pd.DataFrame,
+                 teams: pd.DataFrame, season: pd.Series) -> tuple[pd.DataFrame, list, list]:
+    X = pd.DataFrame(index=df.index)
+    bpo = 6.0
+    iov = 20.0
+
+    X["over"] = df["over"].astype("float32")
+    X["ball"] = df["ball"].astype("float32")
+    X["delivery"] = df["delivery"].astype("float32")
+    X["over_index"] = (df["over"] - 15).clip(lower=0).astype("float32")
+    X["innings"] = df["innings"].astype("float32")
+    X["is_chasing"] = (df["innings"] == 2).astype("float32")
+    X["score"] = df["score"].astype("float32")
+    X["wickets"] = df["wickets"].astype("float32")
+    X["wickets_left"] = (10 - df["wickets"]).clip(lower=0).astype("float32")
+    X["balls_remaining"] = df["balls_remaining"].astype("float32")
+    legal_before = (iov * bpo - df["balls_remaining"]).clip(lower=0)
+    X["balls_bowled"] = legal_before.astype("float32")
+    X["crr"] = (X["score"] * 6 / X["balls_bowled"].replace(0, np.nan)).astype("float32")
+    needed = (df["target"] - df["score"]).clip(lower=0)
+    X["runs_needed"] = needed.astype("float32")
+    X["rrr"] = (needed * 6 / X["balls_remaining"].replace(0, np.nan)).astype("float32")
+    X["run_rate_gap"] = (X["rrr"] - X["crr"]).astype("float32")
+    X["runs_above_par"] = (X["score"] - X["balls_bowled"] / 6 * PAR_RATE).astype("float32")
+    rate = X["rrr"].where(X["is_chasing"] == 1, X["crr"])
+    X["pressure_index"] = (((rate - PAR_RATE) / PAR_RATE) * (1 + X["wickets"] / 10)).astype("float32")
+    X["balls_per_wicket_left"] = (X["balls_remaining"] / X["wickets_left"].replace(0, np.nan)).astype("float32")
+    X["balls_per_required_boundary"] = (X["balls_remaining"] / (needed / 4).replace(0, np.nan)).clip(upper=99).astype("float32")
+
+    # striker / non-striker / bowler state in this innings or match
+    X["batter_runs"] = df["batter_runs"].astype("float32")
+    X["batter_balls"] = df["batter_balls"].astype("float32")
+    X["batter_sr"] = (100 * df["batter_runs"] / df["batter_balls"].replace(0, np.nan)).astype("float32")
+    X["non_striker_runs"] = df["non_striker_runs"].astype("float32")
+    X["non_striker_balls"] = df["non_striker_balls"].astype("float32")
+    X["bowler_balls"] = df["bowler_balls"].astype("float32")
+    X["bowler_runs"] = df["bowler_runs"].astype("float32")
+    X["bowler_wickets"] = df["bowler_wickets"].astype("float32")
+    X["bowler_econ"] = (df["bowler_runs"] * 6 / df["bowler_balls"].replace(0, np.nan)).astype("float32")
+    X["bowler_sr_balls"] = (df["bowler_balls"] / df["bowler_wickets"].replace(0, np.nan)).astype("float32")
+    X["bowler_over_no"] = (df["bowler_balls"] // 6 + 1).astype("float32")
+    X["partnership_runs"] = (df["batter_runs"] + df["non_striker_runs"]).astype("float32")
+    X["fielders_out"] = df["fielders_out"].astype("float32")
+    X["temperature_c"] = df["temperature_c"].astype("float32")
+    X["humidity"] = df["humidity"].astype("float32")
+    X["dew"] = pd.to_numeric(df["dew"], errors="coerce").astype("float32")
+
+    # the over so far and the previous ball: the only momentum the test row has
+    X = X.join(parse_this_over(df["this_over"]))
+    X["ov_run_rate"] = (X["ov_runs"] * 6 / X["ov_balls"].replace(0, np.nan)).astype("float32")
+    X["prev_is_wicket"] = (df["prev_ball"].astype(str) == "W").astype("float32")
+    X["prev_is_boundary"] = df["prev_ball"].astype(str).isin(["4", "6"]).astype("float32")
+    X["prev_is_extra"] = df["prev_ball"].astype(str).isin(["wd", "nb"]).astype("float32")
+    X["prev_is_dot"] = (df["prev_ball"].astype(str) == "0").astype("float32")
+
+    cats = {}
+    for c in ["pitch", "field_plan", "league", "prev_ball"]:
+        if c in df.columns:
+            vals = sorted(df[c].dropna().astype(str).unique().tolist())
+            X[c] = pd.Categorical(df[c].astype(str), categories=vals)
+            cats[c] = vals
+
+    # ---- players.csv: the prior for players the training seasons never saw
+    pmap = players.set_index("player_id")
+    for role, col in [("batter_id", "bat"), ("bowler_id", "bowl")]:
+        ids = df[role].astype(str)
+        j = pmap.reindex(ids.values)
+        if col == "bat":
+            X["p_bat_sr"] = pd.to_numeric(j["career_strike_rate"], errors="coerce").to_numpy("float32")
+            X["p_bat_avg"] = pd.to_numeric(j["career_bat_avg"], errors="coerce").to_numpy("float32")
+        else:
+            X["p_bowl_econ"] = pd.to_numeric(j["career_economy"], errors="coerce").to_numpy("float32")
+            X["p_bowl_sr"] = pd.to_numeric(j["career_bowl_sr"], errors="coerce").to_numpy("float32")
+    # player attributes (same for both roles; taken from the striker's row)
+    jb = pmap.reindex(df["batter_id"].astype(str).values)
+    jw = pmap.reindex(df["bowler_id"].astype(str).values)
+    X["p_born"] = pd.to_numeric(jb["born"], errors="coerce").to_numpy("float32")
+    X["p_debut"] = pd.to_numeric(jb["debut_season"], errors="coerce").to_numpy("float32")
+    X["p_bowl_debut"] = pd.to_numeric(jw["debut_season"], errors="coerce").to_numpy("float32")
+    for name, col, src in [("p_role", "role", jb), ("p_bat_hand", "bat_hand", jb),
+                           ("p_bowl_style", "bowl_style", jw)]:
+        vals = sorted(players[col].dropna().astype(str).unique().tolist())
+        X[name] = pd.Categorical(pd.Series(src[col].astype(str).values, index=X.index),
+                                 categories=vals + ["nan"])
+        cats[name] = vals + ["nan"]
+
+    # ---- venues.csv / teams.csv
+    v = venues.set_index("venue_id")
+    vj = v.reindex(df["venue_id"].astype(str).values)
+    X["v_boundary_m"] = pd.to_numeric(vj["boundary_m"], errors="coerce").to_numpy("float32")
+    X["v_altitude_m"] = pd.to_numeric(vj["altitude_m"], errors="coerce").to_numpy("float32")
+    X["v_dew_prone"] = pd.to_numeric(vj["dew_prone"], errors="coerce").to_numpy("float32")
+    t = teams.set_index("team_id")
+    for side in ["batting_team", "bowling_team"]:
+        vals = sorted(teams["league"].dropna().astype(str).unique().tolist())
+        jt = t.reindex(df[side].astype(str).values)
+        X[f"{side}_league"] = pd.Categorical(
+            pd.Series(jt["league"].astype(str).values, index=X.index), categories=vals)
+        cats[f"{side}_league"] = vals
+
+    # ---- ids as categoricals only where they repeat enough to be learned
+    for role in ["batter_id", "bowler_id", "venue_id"]:
+        s = df[role].astype(str)
+        if s.nunique() <= 1200:
+            vals = sorted(s.dropna().unique().tolist())
+            X[role] = pd.Categorical(s, categories=vals)
+            cats[role] = vals
+
+    # ---- interactions
+    X["ix_over_x_wickets"] = (X["over_index"] * X["wickets"]).astype("float32")
+    X["ix_over_x_rrr"] = (X["over_index"] * X["rrr"]).astype("float32")
+    X["ix_pressure_x_wickets"] = (X["pressure_index"] * X["wickets"]).astype("float32")
+    X["ix_bat_sr_x_balls_left"] = (X["batter_sr"] * X["balls_remaining"] / 100).astype("float32")
+    X["ix_bowler_econ_x_over"] = (X["bowler_econ"] * X["over_index"]).astype("float32")
+    X["ix_skill_vs_econ"] = (X["p_bat_sr"] - X["p_bowl_econ"]).astype("float32")
+
+    X = X.replace([np.inf, -np.inf], np.nan)
+    num = [c for c in X.columns if c not in cats]
+    for c in num:
+        X[c] = pd.to_numeric(X[c], errors="coerce").astype("float32")
+    return X, num, list(cats)
+
+
+def main():
+    global DATA
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--stage", default="all",
+                    choices=["features", "train", "finalize", "predict", "all"])
+    ap.add_argument("--rounds", type=int, default=300)
+    ap.add_argument("--chunk-rounds", type=int, default=80)
+    ap.add_argument("--budget", type=float, default=100.0)
+    ap.add_argument("--val-season", type=int, default=2025)
+    ap.add_argument("--config", default="B")
+    ap.add_argument("--tag", default="mso")
+    ap.add_argument("--data", default=DATA, help="folder with train.csv/test.csv/players.csv/...")
+    a = ap.parse_args()
+    DATA = a.data
+
+    t0 = time.time()
+    os.makedirs(WORK, exist_ok=True)
+    st_path = f"{WORK}/state.json"
+    st = chunked.read_state(st_path)
+    st.setdefault("stages", {})
+
+    def log(m):
+        print(f"[{time.strftime('%H:%M:%S')}] {m}", flush=True)
+
+    def remaining():
+        return a.budget - (time.time() - t0)
+
+    stages = ["features", "train", "finalize", "predict"] if a.stage == "all" else [a.stage]
+
+    if "features" in stages and not st["stages"].get("features"):
+        log("features")
+        tr = pd.read_csv(f"{DATA}/train.csv", low_memory=False)
+        te = pd.read_csv(f"{DATA}/test.csv", low_memory=False)
+        players = pd.read_csv(f"{DATA}/players.csv")
+        venues = pd.read_csv(f"{DATA}/venues.csv")
+        teams = pd.read_csv(f"{DATA}/teams.csv")
+        season_all = pd.Series([int(tr["season"].max())])
+        Xtr, num, cats = add_features(tr, players, venues, teams, season_all)
+        season_te = pd.Series([int(te["season"].max())])
+        Xte, _, _ = add_features(te, players, venues, teams, season_te)
+        # align test categoricals to train categories
+        for c in cats:
+            Xte[c] = pd.Categorical(Xte[c].astype(object), categories=Xtr[c].cat.categories)
+        y = tr["label"].astype(str).values
+        is_val = (tr["season"] == a.val_season).values
+        Xtr[~is_val].to_parquet(f"{WORK}/Xtrain.parquet")
+        Xtr[is_val].to_parquet(f"{WORK}/Xval.parquet")
+        Xte.to_parquet(f"{WORK}/Xtest.parquet")
+        np.save(f"{WORK}/ytrain.npy", y[~is_val])
+        np.save(f"{WORK}/yval.npy", y[is_val])
+        json.dump({"features": num + cats, "cats": cats,
+                   "rows": [int((~is_val).sum()), int(is_val.sum()), int(len(Xte))],
+                   "val_season": a.val_season,
+                   "label_share": pd.Series(y).value_counts(normalize=True).round(4).to_dict()},
+                  open(f"{WORK}/feat_meta.json", "w"), indent=1, default=str)
+        log(f"train {int((~is_val).sum()):,} val {int(is_val.sum()):,} test {len(Xte):,} "
+            f"features {len(num)+len(cats)}")
+        st["stages"]["features"] = True
+        chunked.write_state(st_path, st)
+        if remaining() < 30:
+            return
+
+    meta = json.load(open(f"{WORK}/feat_meta.json"))
+    feats, cats = meta["features"], meta["cats"]
+
+    if "train" in stages and not st["stages"].get("train"):
+        log("train")
+        import lightgbm as lgb
+        from configs import CONFIGS
+        Xtr = pd.read_parquet(f"{WORK}/Xtrain.parquet")
+        Xva = pd.read_parquet(f"{WORK}/Xval.parquet")
+        ytr = np.load(f"{WORK}/ytrain.npy", allow_pickle=True)
+        yva = np.load(f"{WORK}/yval.npy", allow_pickle=True)
+        ytr_c = pd.Categorical(ytr, categories=LABELS).codes
+        yva_c = pd.Categorical(yva, categories=LABELS).codes
+        counts = pd.Series(ytr).value_counts()
+        w = pd.Series(ytr).map({k: len(ytr) / (len(LABELS) * counts[k]) for k in counts.index}).values
+        params = dict(objective="multiclass", num_class=len(LABELS), num_threads=1,
+                      verbose=-1, seed=7, metric="multi_logloss")
+        params.update({k: v for k, v in CONFIGS[a.config].items() if k != "drop_ids"})
+        cat_list = [c for c in cats if c in feats]
+        while True:
+            s = chunked.train_chunk(Xtr[feats], ytr_c, cat_list, params,
+                                    f"{WORK}/train_state.json", f"{WORK}/model.txt",
+                                    a.rounds, chunk_rounds=a.chunk_rounds, weight=w,
+                                    Xva=Xva[feats], yva=yva_c,
+                                    budget_s=max(20.0, remaining() - 10))
+            log(f"rounds {s.get('done_rounds')}/{a.rounds} best {s.get('best_rounds')} "
+                f"val_logloss {s.get('best_val_logloss')} ({s.get('seconds_per_round')} s/round)")
+            if s.get("done_rounds", 0) >= a.rounds or remaining() < 40:
+                break
+        if s.get("done_rounds", 0) < a.rounds:
+            log("unfinished, call again")
+            return
+        st["stages"]["train"] = True
+        chunked.write_state(st_path, st)
+
+    if "finalize" in stages and not st["stages"].get("finalize"):
+        log("finalize")
+        import lightgbm as lgb
+        Xva = pd.read_parquet(f"{WORK}/Xval.parquet")[feats]
+        yva = np.load(f"{WORK}/yval.npy", allow_pickle=True)
+        ts = chunked.read_state(f"{WORK}/train_state.json")
+        it = int(ts.get("best_rounds") or ts.get("done_rounds"))
+        b = lgb.Booster(model_file=f"{WORK}/model_best.txt")
+        pva = b.predict(Xva, num_iteration=it)
+        rep_raw = ev.report(yva, np.array(LABELS)[np.argmax(pva, 1)])
+        mult, tuned = ev.tune_multipliers(pva, yva)
+        rep_tuned = ev.report(yva, np.array(LABELS)[np.argmax(pva * mult, 1)])
+        print("\nvalidation argmax:\n" + ev.pretty(rep_raw))
+        print("\nvalidation + multipliers:\n" + ev.pretty(rep_tuned))
+        mdir = f"{WORK}/model_{a.tag}"
+        os.makedirs(mdir, exist_ok=True)
+        b.save_model(f"{mdir}/model.txt")
+        json.dump({"config": a.config, "rounds": it, "features": feats, "cats": cats,
+                   "multipliers": dict(zip(LABELS, mult.tolist())),
+                   "val_macro_f1_argmax": rep_raw["macro_f1"],
+                   "val_macro_f1_tuned": rep_tuned["macro_f1"],
+                   "val_season": meta["val_season"]},
+                  open(f"{mdir}/meta.json", "w"), indent=1)
+        ev.log_run(f"{HERE}/out/leaderboard.csv", f"mso_{a.tag}", rep_tuned,
+                   {"source": "mso.py", "val_macro_f1_argmax": rep_raw["macro_f1"]})
+        st["stages"]["finalize"] = True
+        st["model_dir"] = mdir
+        chunked.write_state(st_path, st)
+
+    if "predict" in stages and not st["stages"].get("predict"):
+        log("predict")
+        import lightgbm as lgb
+        mdir = st["model_dir"]
+        m = json.load(open(f"{mdir}/meta.json"))
+        b = lgb.Booster(model_file=f"{mdir}/model.txt")
+        Xte = pd.read_parquet(f"{WORK}/Xtest.parquet")[m["features"]]
+        proba = b.predict(Xte, num_iteration=m["rounds"])
+        mult = np.array([m["multipliers"][l] for l in LABELS])
+        pred = np.array(LABELS)[np.argmax(proba * mult, axis=1)]
+        te = pd.read_csv(f"{DATA}/test.csv", usecols=["id"])
+        smp = pd.read_csv(f"{DATA}/sample_submission.csv")
+        out = pd.DataFrame({smp.columns[0]: smp[smp.columns[0]].astype(str)})
+        pmap = pd.Series(pred, index=te["id"].astype(str).values)
+        out[smp.columns[1]] = out[smp.columns[0]].map(pmap)
+        miss = int(out[smp.columns[1]].isna().sum())
+        if miss:
+            log(f"WARNING {miss} sample ids not in test")
+            out[smp.columns[1]] = out[smp.columns[1]].fillna(pd.Series(pred).mode()[0])
+        path = f"{WORK}/submission_{a.tag}.csv"
+        out.to_csv(path, index=False)
+        checks = {"rows": int(len(out)), "rows_match_sample": int(len(out)) == int(len(smp)),
+                  "nan": int(out[smp.columns[1]].isna().sum()),
+                  "dup_ids": int(out[out.columns[0]].duplicated().sum()),
+                  "labels_ok": set(out[smp.columns[1]].unique()) <= set(LABELS),
+                  "counts": {k: int(v) for k, v in out[smp.columns[1]].value_counts().items()}}
+        print(json.dumps(checks, indent=1))
+        st["stages"]["predict"] = True
+        st["submission"] = path
+        chunked.write_state(st_path, st)
+
+    print("DONE", json.dumps({k: st["stages"].get(k, False) for k in
+                              ["features", "train", "finalize", "predict"]}))
+    if st.get("submission"):
+        print("submission:", st["submission"])
+
+
+if __name__ == "__main__":
+    main()
