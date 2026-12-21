@@ -73,7 +73,7 @@ seed-level one is two to three times too small.
 | gap hunter net as a fourth member | +0.0015 cluster on the older blend | not worth a slot |
 | multinomial stacker over five members | +0.0027, cluster se 0.0020 | indistinguishable from zero |
 | pseudo-labelling the test rows | -0.0002 on top of the reconstruction | dropped |
-| rows rebuilt from the test file's `this_over` | +0.0040, cluster se 0.0014, all of it on unseen-player rows | dropped for eligibility risk |
+| rows rebuilt from the test file's `this_over` | -0.0017, cluster se 0.0028, leak-free simulation (below) | not used |
 | CatBoost, XGBoost, run-structured factorisation | 0.4125, 0.3969, 0.3934 all rows | all below the tree |
 | wider nets, more seeds, tree-variant blends | inside noise | dropped |
 | test-file duplicate lookup | 0.00% of test rows match any training row | not available |
@@ -82,6 +82,30 @@ Two facts about the data drove every choice. `test.csv` is one random ball from
 each of 30,000 matches, shuffled, with no `match_id`, so no feature may depend on
 neighbouring deliveries. And the `id` column is a random 9-character base32 hash
 with no relation to row order or match structure.
+
+## The reconstruction, and the leak that flatters it
+
+`this_over` lists the earlier outcomes of the current over, so walking backwards
+from a row rebuilds those earlier deliveries with their labels and their counters.
+`reconstruct.py` does that, and it is exact: on 214,312 rebuilt training
+deliveries, label, ball, score, wickets, balls remaining and every bowler counter
+come out exactly right, with the striker known on 86.8% of them and the
+non-striker on 95.9%.
+
+Measured honestly it buys nothing on this pipeline. The trap is that if the
+simulation rebuilds from every row it also scores, then a scored row's own
+delivery is rebuilt from a later ball of the same over and enters the training
+set with its label: in our first simulation all 53,732 distinct rebuilt keys were
+also scored rows, and the apparent gain was +0.035. The test file cannot do that,
+because it holds one ball per match and there is no later ball to rebuild from.
+
+The leak-free version takes the last delivery of each over as the source, 10,596
+rows that nothing else can rebuild, and scores exactly those. Rebuilding from them
+adds 53,732 rows, 0.28 of the training base against the real 0.30. Scored on the
+same rows: 0.4098 without, 0.4082 with, delta -0.0017 with a cluster se of 0.0028.
+A one-row-per-match simulation, which is the same structure the gap hunter used,
+gave -0.0071 on 1,150 rows. So the method is worth about zero here, and the
+eligibility question never has to be answered.
 
 ## The one number to remember
 
