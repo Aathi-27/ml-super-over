@@ -364,6 +364,9 @@ def main():
                     help="train on every season (no holdout); multipliers must be supplied")
     ap.add_argument("--multipliers-json", default=None)
     ap.add_argument("--data", default=None, help="folder with train.csv/test.csv/players.csv/...")
+    ap.add_argument("--chunk-plan", default="",
+                    help="explicit rounds per chunk, e.g. 80,80,80,60 - reproduces a run whose "
+                         "chunk sizes were sized by the time budget")
     ap.add_argument("--exact-chunks", action="store_true",
                     help="train exactly --chunk-rounds per call, ignoring the time budget: "
                          "makes the chunk schedule deterministic and the run reproducible")
@@ -495,11 +498,13 @@ def main():
             cats = [c for c in cats if c not in id_cols]
             log("drop_ids: training without " + ", ".join(sorted(id_cols)))
         cat_list = [c for c in cats if c in feats]
+        plan = [int(x) for x in a.chunk_plan.split(",") if x.strip()] if a.chunk_plan else []
         while True:
             s = chunked.train_chunk(Xtr[feats], ytr_c, cat_list, params,
                                     f"{WORK}/train_state_{a.tag}.json", f"{WORK}/model_{a.tag}.txt",
                                     a.rounds, chunk_rounds=a.chunk_rounds, weight=w,
                                     exact_chunks=a.exact_chunks,
+                                    chunk_plan=plan,
                                     Xva=(Xva[feats] if Xva is not None else None), yva=yva_c,
                                     budget_s=max(20.0, remaining() - 10))
             log(f"rounds {s.get('done_rounds')}/{a.rounds} best {s.get('best_rounds')} "

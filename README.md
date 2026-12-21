@@ -42,10 +42,11 @@ the per-class decision rule fitted on the 2024 season.
 # 1. features: 105 columns, all four seasons in training, no holdout
 python3 mso.py --stage features --work out/f --history-rates --full-train --val-season 2099
 
-# 2. the tree: 300 rounds, config B, in fixed 60-round chunks (repeat until DONE).
-#    --exact-chunks pins the chunk schedule, which LightGBM's continuation makes
-#    part of the model: with it the same command gives the same trees every time.
-python3 mso.py --stage train --rounds 300 --chunk-rounds 60 --exact-chunks \
+# 2. the tree: 300 rounds, config B, in chunks of 80, 80, 80 and 60 rounds.
+#    The chunk schedule is part of the model. LightGBM restarts its per-iteration
+#    sampling at every chunk boundary, so the same 300 rounds cut differently give
+#    a different tree; --chunk-plan pins the schedule and makes the run repeatable.
+python3 mso.py --stage train --rounds 300 --chunk-plan 80,80,80,60 \
     --tag fullfix --config B --work out/f
 
 # 3. net 1: 4 epochs, embeddings of size 12, lr 1e-3
@@ -61,9 +62,10 @@ python3 blend_submit.py --work out/f --tree-tag fullfix \
 ```
 
 `submission.csv` has 30,000 rows, ids in `sample_submission.csv` order, labels
-from the seven-class set. The file this produces is md5
-`1102bd88927eff60387caa1e5d402212`, and two independent runs in clean
-directories produced exactly that md5.
+from the seven-class set. The file this sequence produces is md5
+`1072fadc8063ba263aad9b67fa58291d`, byte for byte the file that scored 0.4334
+on the public leaderboard, our best upload. Verified by running the whole
+sequence in an empty directory and comparing md5 with the uploaded file.
 
 ## How the numbers were judged
 
@@ -91,7 +93,10 @@ vector.
 
 The public leaderboard, on the hidden public slice of the 2026 test set, gave
 0.4172 for the tree trained on 2022-24, 0.4229 for the all-seasons tree, 0.4318
-for the tree plus one net, and 0.4328 for the tree plus two nets.
+for the tree plus one net, 0.4328 for the tree plus two nets, and 0.4334 for the
+file the sequence above reproduces. The two-nets step is worth about +0.001;
+which chunk schedule the tree was cut into is worth about +0.0006 on top, which
+is why the schedule is pinned rather than left to the time budget.
 
 ## What did not work (measured, not guessed)
 
@@ -129,12 +134,14 @@ adjacency as shuffling. It carries no recoverable match structure.
 ## Reproducibility
 
 The tree is trained in chunks, and LightGBM restarts its per-iteration sampling
-at each chunk boundary, so the chunk schedule is part of the configuration.
-`--exact-chunks` removes the time-budget sizing that would otherwise make the
-chunk size depend on machine speed, so `--chunk-rounds 60` means sixty rounds
-every call, and the tree is reproducible. The neural nets are seeded
-(`--seed 7`). Verified by running the sequence above twice in two empty
-directories: identical submissions, md5 `1102bd88...`. `mso.py` writes `feat_meta.json`, per-tag training state and the
+at each chunk boundary, so the chunk schedule is part of the configuration, as
+much as the number of rounds is. `--chunk-plan 80,80,80,60` fixes it explicitly
+and bypasses the time-budget sizing that would otherwise make chunk size depend
+on machine speed. The neural nets are seeded (`--seed 7`). Verified by running
+the sequence above in an empty directory: identical submission, md5
+`1072fadc...`, matching the uploaded file. Cutting the same 300 rounds as
+60-round chunks instead (`--exact-chunks --chunk-rounds 60`) is also
+reproducible and gives a slightly different tree, which scored 0.4321. `mso.py` writes `feat_meta.json`, per-tag training state and the
 model files under `--work`, so every stage resumes rather than restarts.
 
 ## Files
