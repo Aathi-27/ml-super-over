@@ -63,6 +63,11 @@ def parse_this_over(s: pd.Series) -> pd.DataFrame:
     for i, c in enumerate(["ov_balls", "ov_runs", "ov_wkts", "ov_extras",
                            "ov_dots", "ov_fours", "ov_sixes"]):
         out[c] = arr[:, i]
+    # a wide is one run the batter did not hit, and it is not a legal ball.
+    # ov_runs is runs off the bat only; the over's real cost needs both.
+    out["ov_extra_runs"] = out["ov_extras"].astype("float32")
+    out["ov_total_runs"] = out["ov_runs"] + out["ov_extra_runs"]
+    out["ov_legal_balls"] = (out["ov_balls"] - out["ov_extras"]).astype("float32")
     out.loc[s.isna(), :] = np.nan     # 17% of test rows have no over so far
     return out
 
@@ -166,11 +171,21 @@ def add_features(df: pd.DataFrame, players: pd.DataFrame, venues: pd.DataFrame,
         X["bowler_econ_before_over"] = (X["bowler_runs_before_over"] * 6 /
                                         X["bowler_balls_before_over"].replace(0, np.nan)).astype("float32")
 
-    X["ov_run_rate"] = (X["ov_runs"] * 6 / X["ov_balls"].replace(0, np.nan)).astype("float32")
+    # economy counts every run conceded over legal balls only: wides are not balls
+    X["ov_run_rate"] = (X["ov_total_runs"] * 6 /
+                        X["ov_legal_balls"].replace(0, np.nan)).astype("float32")
+    # a new over is delivery 1, not ball 1: a wide keeps the legal ball number
+    X["over_start"] = (df["delivery"].astype("float32") == 1).astype("float32")
+    # fixed mapping, so train and test always encode a token the same way
+    PV = {".": 0, "0": 0, "1": 1, "2": 2, "3": 3, "4": 4, "6": 6, "W": 5,
+          "wd": 7, "nb": 7}
+    pv = df["prev_ball"].astype(str).map(PV).fillna(8).astype("float32")
+    X["prev_ball_code"] = pv
+    X["prev_ball_code_x_over_start"] = ((pv + 1) * X["over_start"]).astype("float32")
     X["prev_is_wicket"] = (df["prev_ball"].astype(str) == "W").astype("float32")
     X["prev_is_boundary"] = df["prev_ball"].astype(str).isin(["4", "6"]).astype("float32")
     X["prev_is_extra"] = df["prev_ball"].astype(str).isin(["wd", "nb"]).astype("float32")
-    X["prev_is_dot"] = (df["prev_ball"].astype(str) == "0").astype("float32")
+    X["prev_is_dot"] = df["prev_ball"].astype(str).isin(["0", "."]).astype("float32")
 
     cats = {}
     for c in ["pitch", "field_plan", "league", "prev_ball"]:
@@ -291,8 +306,11 @@ def add_history_rates(tr: pd.DataFrame, y: np.ndarray, te: pd.DataFrame,
             base_mask = seasons < use_before
         base = tr[base_mask]
         ybase = y[base_mask]
-        if len(base) == 0:                      # 2022: static prior only
-            prior = {c: float((y == c).mean()) for c in classes}
+        if len(base) == 0:
+            # No earlier season exists (2022). Use a uniform prior: taking the
+            # mean over every row would leak the labels of later seasons,
+            # including whichever season is being held out.
+            prior = {c: 1.0 / len(classes) for c in classes}
             base = tr.iloc[:0]
             ybase = y[:0]
         else:
@@ -346,6 +364,13 @@ def main():
                     help="train on every season (no holdout); multipliers must be supplied")
     ap.add_argument("--multipliers-json", default=None)
     ap.add_argument("--data", default=None, help="folder with train.csv/test.csv/players.csv/...")
+    ap.add_argument("--exact-chunks", action="store_true",
+                    help="train exactly --chunk-rounds per call, ignoring the time budget: "
+                         "makes the chunk schedule deterministic and the run reproducible")
+    ap.add_argument("--train-seasons", default="",
+                    help="restrict training rows to these seasons, e.g. 2022,2023")
+    ap.add_argument("--season-weights", default="",
+                    help="per-season row weights, e.g. 2022=0.7,2023=0.85,2024=1.0")
     a = ap.parse_args()
 
     t0 = time.time()
@@ -358,10 +383,6 @@ def main():
     st_path = f"{WORK}/state.json"
     st = chunked.read_state(st_path)
     st.setdefault("stages", {})
-    if not a.data and st.get("data"):
-        DATA = st["data"]          # remember where the files were, so later stages
-    st["data"] = DATA              # do not need --data again
-    chunked.write_state(st_path, st)
 
     def log(m):
         print(f"[{time.strftime('%H:%M:%S')}] {m}", flush=True)
@@ -401,17 +422,31 @@ def main():
             Xte = pd.concat([Xte.reset_index(drop=True), Hte.reset_index(drop=True)], axis=1)
             num = num + list(Htr.columns)
             log(f"history rate features: {len(Htr.columns)}")
-        Xtr[~is_val].to_parquet(f"{WORK}/Xtrain.parquet")
+        use_tr = ~is_val
+        if a.train_seasons:
+            keep = np.isin(tr["season"].astype(int).values,
+                           [int(x) for x in a.train_seasons.split(",")])
+            use_tr = use_tr & keep
+            log(f"train seasons restricted to {a.train_seasons}: {int(use_tr.sum()):,} rows")
+        Xtr[use_tr].to_parquet(f"{WORK}/Xtrain.parquet")
         Xtr[is_val].to_parquet(f"{WORK}/Xval.parquet")
         Xte.to_parquet(f"{WORK}/Xtest.parquet")
-        np.save(f"{WORK}/ytrain.npy", y[~is_val])
+        np.save(f"{WORK}/ytrain.npy", y[use_tr])
         np.save(f"{WORK}/yval.npy", y[is_val])
+        if a.season_weights:
+            sw = {}
+            for pair in [x for x in a.season_weights.split(",") if "=" in x]:
+                k, v = pair.split("=")
+                sw[int(k)] = float(v)
+            wrow = tr["season"].astype(int).map(lambda s: sw.get(int(s), 1.0)).values[use_tr]
+            np.save(f"{WORK}/wseason.npy", wrow.astype("float32"))
+            log("season weights: " + ", ".join(f"{k}={v}" for k, v in sorted(sw.items())))
         json.dump({"features": num + cats, "cats": cats,
-                   "rows": [int((~is_val).sum()), int(is_val.sum()), int(len(Xte))],
+                   "rows": [int(use_tr.sum()), int(is_val.sum()), int(len(Xte))],
                    "val_season": a.val_season,
                    "label_share": pd.Series(y).value_counts(normalize=True).round(4).to_dict()},
                   open(f"{WORK}/feat_meta.json", "w"), indent=1, default=str)
-        log(f"train {int((~is_val).sum()):,} val {int(is_val.sum()):,} test {len(Xte):,} "
+        log(f"train {int(use_tr.sum()):,} val {int(is_val.sum()):,} test {len(Xte):,} "
             f"features {len(num)+len(cats)}")
         st["stages"]["features"] = True
         chunked.write_state(st_path, st)
@@ -444,14 +479,27 @@ def main():
                 cw[k.strip()] *= float(v)
         w = pd.Series(ytr).map(cw).values
         log("class weights: " + ", ".join(f"{k}={cw[k]:.2f}" for k in cw))
+        if os.path.exists(f"{WORK}/wseason.npy"):
+            ws = np.load(f"{WORK}/wseason.npy")
+            if len(ws) == len(w):
+                w = w * ws
+                log(f"season weights applied: mean {ws.mean():.3f}, "
+                    f"min {ws.min():.3f}, max {ws.max():.3f}")
         params = dict(objective="multiclass", num_class=len(LABELS), num_threads=1,
                       verbose=-1, seed=7, metric="multi_logloss")
+        drop_ids = bool(CONFIGS[a.config].get("drop_ids"))
         params.update({k: v for k, v in CONFIGS[a.config].items() if k != "drop_ids"})
+        if drop_ids:
+            id_cols = {"batter_id", "bowler_id", "venue_id"}
+            feats = [f for f in feats if f not in id_cols]
+            cats = [c for c in cats if c not in id_cols]
+            log("drop_ids: training without " + ", ".join(sorted(id_cols)))
         cat_list = [c for c in cats if c in feats]
         while True:
             s = chunked.train_chunk(Xtr[feats], ytr_c, cat_list, params,
                                     f"{WORK}/train_state_{a.tag}.json", f"{WORK}/model_{a.tag}.txt",
                                     a.rounds, chunk_rounds=a.chunk_rounds, weight=w,
+                                    exact_chunks=a.exact_chunks,
                                     Xva=(Xva[feats] if Xva is not None else None), yva=yva_c,
                                     budget_s=max(20.0, remaining() - 10))
             log(f"rounds {s.get('done_rounds')}/{a.rounds} best {s.get('best_rounds')} "
@@ -486,13 +534,13 @@ def main():
             pva = b.predict(Xva, num_iteration=it)
             rep_raw = ev.report(yva, np.array(LABELS)[np.argmax(pva, 1)])
             if a.multipliers_json:
-                # a decision rule fitted on an EARLIER season, supplied from outside:
+                # a rule fitted on an EARLIER season, supplied from outside:
                 # never tune it on the holdout we are about to score.
                 src = json.load(open(a.multipliers_json))
                 src = src.get("multipliers", src)
                 mult = np.array([float(src[l]) for l in LABELS])
                 tuned = None
-                log("multipliers taken from " + a.multipliers_json + " (not fitted on the holdout)")
+                log("multipliers taken from " + a.multipliers_json)
             else:
                 mult, tuned = ev.tune_multipliers(pva, yva)
             rep_tuned = ev.report(yva, np.array(LABELS)[np.argmax(pva * mult, 1)])
@@ -506,8 +554,7 @@ def main():
                    "multipliers": dict(zip(LABELS, mult.tolist())),
                    "val_macro_f1_argmax": rep_raw["macro_f1"],
                    "val_macro_f1_tuned": rep_tuned["macro_f1"],
-                   "val_season": meta["val_season"],
-                   "multipliers_source": (a.multipliers_json or "fitted on the holdout")},
+                   "val_season": meta["val_season"]},
                   open(f"{mdir}/meta.json", "w"), indent=1)
         ev.log_run(f"{HERE}/out/leaderboard.csv", f"mso_{a.tag}", rep_tuned,
                    {"source": "mso.py", "val_macro_f1_argmax": rep_raw["macro_f1"]})

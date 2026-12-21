@@ -4,16 +4,17 @@ Predicts the outcome of a delivery in the death overs as one of seven classes:
 `dot, single, double, four, six, wicket, extra`. Scored on macro-F1, so the rare
 classes matter as much as the common ones.
 
-Everything here trains on the organizers' provided files only. No outside data is
-used, and nothing is hand-labelled.
+Everything here trains on the organizers' provided files only. No outside data,
+no hand-labelling of the test set. The rules as published are quoted in
+[NOTES.md](NOTES.md).
 
 ## Data
 
 Put the organizers' files here:
 
 ```
-data/real/train.csv          # 2022-2025 seasons
-data/real/test.csv           # 2026 season
+data/real/train.csv          # 2022-2025 seasons, in match order, with match_id
+data/real/test.csv           # 2026 season, one random ball per match, shuffled
 data/real/players.csv
 data/real/venues.csv
 data/real/teams.csv
@@ -28,109 +29,122 @@ data/real/sample_submission.csv
 python3 -m pip install -r requirements.txt
 ```
 
-LightGBM 4.x, scikit-learn, pandas, pyarrow, numpy. One CPU is enough.
+LightGBM 4.x, CatBoost, XGBoost, scikit-learn, torch (CPU), pandas, pyarrow,
+numpy. One CPU is enough; the full run below takes fifteen to twenty minutes.
 
-## The uploaded submissions, exactly
+## The uploaded file, exactly
 
-Two files were uploaded for this round, and both are the output of the commands
-below run from a clean clone of this repository with only the organizers' files
-in `data/real/`. A full run takes five to ten minutes on one CPU.
-
-**A. Holdout model** (train 2022-2024, hold out 2025 to score it):
-
-```bash
-python3 mso.py --stage features --work out/p --history-rates
-python3 mso.py --stage train --rounds 300 --chunk-rounds 80 --tag p --work out/p
-python3 mso.py --stage finalize --tag p --work out/p --multipliers-json multipliers_2024.json
-python3 mso.py --stage predict --tag p --work out/p
-# -> out/p/submission_p.csv   md5 25a09b2bcda30925f6b7b509d2608947
-```
-
-**B. All-seasons model** (no holdout, every season in training):
+The submitted file is an ensemble of one LightGBM model and two small neural
+nets, each trained on all four seasons, blended by fixed weights and then given
+the per-class decision rule fitted on the 2024 season.
 
 ```bash
+# 1. features: 105 columns, all four seasons in training, no holdout
 python3 mso.py --stage features --work out/f --history-rates --full-train --val-season 2099
-python3 mso.py --stage train --rounds 300 --chunk-rounds 80 --tag full --work out/f
-python3 mso.py --stage finalize --tag full --work out/f --multipliers-json multipliers_2024.json
-python3 mso.py --stage predict --tag full --work out/f
-# -> out/f/submission_full.csv   md5 71f38186c1d37505fd2ae138c4b11a9f
+
+# 2. the tree: 300 rounds, config B, in fixed 60-round chunks (repeat until DONE).
+#    --exact-chunks pins the chunk schedule, which LightGBM's continuation makes
+#    part of the model: with it the same command gives the same trees every time.
+python3 mso.py --stage train --rounds 300 --chunk-rounds 60 --exact-chunks \
+    --tag fullfix --config B --work out/f
+
+# 3. net 1: 4 epochs, embeddings of size 12, lr 1e-3
+python3 nn_model.py --work out/f --epochs 4  --tag nnS1 --lr 1e-3 --seed 7
+
+# 4. net 2: 15 epochs, weight decay 1e-4, lr 5e-4
+python3 nn_model.py --work out/f --epochs 15 --tag nnS2 --lr 5e-4 --wd 1e-4 --seed 7
+
+# 5. blend 0.60 / 0.15 / 0.25 and write the submission
+python3 blend_submit.py --work out/f --tree-tag fullfix \
+    --nets nnS1:0.15 nnS2:0.25 --tree-weight 0.60 \
+    --multipliers multipliers_2024.json --out submission.csv
 ```
 
-Both files: 30,000 rows, ids in `sample_submission.csv` order, no missing labels,
-labels drawn only from the training label set.
+`submission.csv` has 30,000 rows, ids in `sample_submission.csv` order, labels
+from the seven-class set. The file this produces is md5
+`1102bd88927eff60387caa1e5d402212`, and two independent runs in clean
+directories produced exactly that md5.
 
-On the 2025 season holdout (64,328 rows, model A):
+## How the numbers were judged
 
-| decision rule | macro-F1 |
-| --- | --- |
-| argmax, no rule | 0.3920 |
-| the 2024 multipliers from `multipliers_2024.json` | **0.4131** |
-| multipliers tuned on the holdout itself (upper bound, not usable) | 0.4136 |
+Two referees, because the test set is not a random sample of the training rows:
 
-Per-class F1 with the 2024 multipliers: dot 0.586, single 0.513, double 0.228,
-four 0.391, six 0.479, wicket 0.404, extra 0.290.
+- **All rows.** Every death-overs ball of the 2025 season held out (64,328 rows).
+- **Test-matched.** One random ball per match from 2025, 20 seeds, so each slice
+  is 1,150 rows and the reported number is the mean over slices. This is the
+  shape of the real test set, and the class mix shifts with it: wickets are 8.4%
+  of the test-matched population against 7.7% of all balls.
 
-Model B has no holdout by construction, so its score is only the public one.
+The decision rule (per-class multipliers) is always fitted on a season *before*
+the one being scored, never on the scored season. Fitting it on a 1,150-row
+test-matched slice and scoring the same slice gives 0.4353 and is an illusion:
+fit on one slice, score another, and it falls to 0.4085, worse than the shipped
+vector.
 
-**Determinism, honestly.** Training is chunked because a full run does not fit in
-one short process. Each chunk continues from the saved booster, and LightGBM
-restarts its per-iteration random sampling at that boundary, so the chunk schedule
-is part of the configuration: with `--chunk-rounds 80` throughout you get the two
-files above, and a different schedule gives a model that is statistically the same
-(95% identical predictions) but not bit-identical. The commands above are the
-exact ones that produced the uploaded files.
+| model | all rows | test-matched |
+| --- | --- | --- |
+| tree alone, argmax | 0.3909 | 0.3973 |
+| tree alone, with the rule | 0.4134 | 0.4188 |
+| net 1 alone | 0.4069 | 0.4102 |
+| net 2 alone | 0.4114 | 0.4143 |
+| **blend 0.60 / 0.15 / 0.25** | **0.4191** | **0.4228** |
+
+The public leaderboard, on the hidden public slice of the 2026 test set, gave
+0.4172 for the tree trained on 2022-24, 0.4229 for the all-seasons tree, 0.4318
+for the tree plus one net, and 0.4328 for the tree plus two nets.
+
+## What did not work (measured, not guessed)
+
+- More tree capacity: 63 leaves 0.3917 against 31 leaves 0.3933 argmax; 400 and
+  500 rounds peaked at 300. Season weights, class-weight power, isotonic
+  calibration, blends of tree variants: all inside noise.
+- CatBoost with ordered target statistics (0.4125 all rows) and XGBoost with
+  native categorical splits (0.3969): both below the tree.
+- A run-structured factorisation, extras head times six-way run head: 0.3934.
+- Averaging four neural-net seeds: 0.4202 test-matched against 0.4215 for a
+  single net. The nets are too similar to each other.
+- Per-class blend weights fitted on 2024 and applied to 2025: 0.3159. A learned
+  stacker does not transfer between seasons here.
+- Prior-shift correction toward the test-matched class mix: 0.3960 at strength
+  0.5 against 0.4188 for doing nothing.
+- Refitting the decision rule on a small test-matched slice: see above.
 
 ## Why the model looks like this
 
 Two facts about the files drive every choice:
 
 1. **test.csv is one random ball from each of 30,000 different matches**, shuffled,
-   with no `match_id`. No feature may depend on neighbouring deliveries: there is
-   no "last 6 balls", no partnership, no runs-this-over taken from history.
-   Everything comes from what the row itself carries (score, wickets, balls
-   remaining, target, batter/non-striker/bowler state, fielders out, pitch, dew,
-   field plan, temperature, humidity, parsed `this_over` and `prev_ball`) plus
-   joins to `players.csv`, `venues.csv` and `teams.csv`.
+   with no `match_id`. No feature may depend on neighbouring deliveries: no
+   "last 6 balls", no partnership, no runs-this-over from history. Everything is
+   row-local plus joins to the player, venue and team tables.
 2. **test is the 2026 season**, so player skill has to come from career stats and
-   from earlier seasons. Player profiles are built per season from strictly
-   earlier seasons (smoothed with alpha=25, plus log1p of the count), never from
-   the row's own season, and never from its own match.
+   earlier seasons. The season-safe player profiles use strictly earlier seasons
+   for every training row, so no row sees its own season.
 
-Validation holds out the whole 2025 season rather than random matches, because
-the test season is a future one.
+The `id` column is a random 9-character base32 hash: unique in both files, zero
+overlap between train and test, no relation to row order (Spearman 0.002) and no
+relation to the over, the score or the season. Sorting by id gives the same
+adjacency as shuffling. It carries no recoverable match structure.
 
-## What did not help (all measured on the same 2025 holdout)
+## Reproducibility
 
-- More capacity: 270, 400, 464 and 500 rounds all landed at or below the 220-round
-  model.
-- Isotonic calibration before the multipliers: 0.4118 -> 0.4114.
-- A doubles specialist with redistribution of its probability: 0.4132-0.4146,
-  inside noise, and doubles sit at an information ceiling near 0.25 F1.
-- Class-weight power 1.5 instead of 1.0: 0.4142, no change.
-- Blending this model with variants trained on different feature sets: +0.0004 at
-  best.
-- Recency and this-over-history features: no gain.
+The tree is trained in chunks, and LightGBM restarts its per-iteration sampling
+at each chunk boundary, so the chunk schedule is part of the configuration.
+`--exact-chunks` removes the time-budget sizing that would otherwise make the
+chunk size depend on machine speed, so `--chunk-rounds 60` means sixty rounds
+every call, and the tree is reproducible. The neural nets are seeded
+(`--seed 7`). Verified by running the sequence above twice in two empty
+directories: identical submissions, md5 `1102bd88...`. `mso.py` writes `feat_meta.json`, per-tag training state and the
+model files under `--work`, so every stage resumes rather than restarts.
 
-## Checks before an upload
+## Files
 
-`predict` prints and enforces: `rows` equal to the sample's row count,
-`rows_match_sample`, `nan` 0, `dup_ids` 0, and `labels_ok` (the emitted labels are
-a subset of the training label set).
-
-## The general pipeline
-
-`diagnose.py` and `run_real.py` are a schema-agnostic version of the same idea,
-kept because they run on any file with the same columns and print the diagnostics
-(label share by over, train/test drift, id signal) that were used to decide the
-features above:
-
-```bash
-python3 diagnose.py --train data/real/train.csv --test data/real/test.csv \
-    --sample data/real/sample_submission.csv --work out/real
-python3 run_real.py --train data/real/train.csv --test data/real/test.csv \
-    --sample data/real/sample_submission.csv --work out/real \
-    --config B --total-rounds 300 --budget 100
-```
-
-`--config` selects one of four settings in `configs.py`. `mso.py` is the model
-that was actually submitted.
+| file | what it does |
+| --- | --- |
+| `mso.py` | features, tree training, finalize, predict; the dataset-specific pipeline |
+| `nn_model.py` | entity-embedding net: categorical and id embeddings plus a numeric trunk |
+| `blend_submit.py` | averages the tree and net probabilities and writes the submission |
+| `alt_models.py` | CatBoost and XGBoost runs on the same features, for comparison |
+| `multipliers_2024.json` | the per-class decision rule, fitted on the 2024 season only |
+| `chunked.py`, `evalutil.py`, `configs.py` | resumable training, scoring, model configs |
+| `diagnose.py`, `run_real.py`, `features.py`, `schema.py`, `predict.py`, `sweep.py`, `blend.py` | a schema-agnostic version of the same pipeline, used for the early diagnostics |

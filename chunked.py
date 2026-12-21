@@ -41,7 +41,8 @@ def _logloss(booster, Xva, yva) -> float:
 
 def train_chunk(X, y, cats, params, state_path: str, model_path: str,
                 total_rounds: int, chunk_rounds: int = 60, weight=None,
-                Xva=None, yva=None, budget_s: float = 95.0) -> dict:
+                Xva=None, yva=None, budget_s: float = 95.0,
+                exact_chunks: bool = False) -> dict:
     """Train up to chunk_rounds more rounds, sized to fit the remaining budget."""
     import lightgbm as lgb
     state = read_state(state_path)
@@ -54,7 +55,7 @@ def train_chunk(X, y, cats, params, state_path: str, model_path: str,
                     free_raw_data=False)
     n = min(chunk_rounds, total_rounds - done)
     per_round = state.get("seconds_per_round")
-    if per_round:
+    if per_round and not exact_chunks:
         fit = int(max(5, (budget_s - 12) / per_round))   # 12 s for dataset + predict
         n = max(5, min(n, fit))
     b = lgb.train(params, d, n, init_model=init)
