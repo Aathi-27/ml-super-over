@@ -55,7 +55,13 @@ python3 nn_model.py --work out/f --epochs 4  --tag nnS1 --lr 1e-3 --seed 7
 # 4. net 2: 15 epochs, weight decay 1e-4, lr 5e-4
 python3 nn_model.py --work out/f --epochs 15 --tag nnS2 --lr 5e-4 --wd 1e-4 --seed 7
 
-# 5. blend 0.60 / 0.15 / 0.25 and write the submission
+# 5. finalize: load the finished booster, save it as model_fullfix/model.txt
+#    (with --full-train there is no holdout, so the decision rule comes from the
+#    multipliers file rather than being fitted here)
+python3 mso.py --stage finalize --tag fullfix --config B --work out/f \
+    --multipliers-json multipliers_2024.json --history-rates --full-train --val-season 2099
+
+# 6. blend 0.60 / 0.15 / 0.25 and write the submission
 python3 blend_submit.py --work out/f --tree-tag fullfix \
     --nets nnS1:0.15 nnS2:0.25 --tree-weight 0.60 \
     --multipliers multipliers_2024.json --out submission.csv
