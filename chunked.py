@@ -59,7 +59,10 @@ def train_chunk(X, y, cats, params, state_path: str, model_path: str,
         n = min(chunk_plan[idx] if idx < len(chunk_plan) else chunk_plan[-1],
                 total_rounds - done)
     per_round = state.get("seconds_per_round")
-    if per_round and not exact_chunks:
+    if per_round and not exact_chunks and not chunk_plan:
+        # With an explicit --chunk-plan the schedule must win: clipping the chunk
+        # to the time budget would silently change the rounds per chunk (and with
+        # it the tree), so a planned chunk always runs to its full size.
         fit = int(max(5, (budget_s - 12) / per_round))   # 12 s for dataset + predict
         n = max(5, min(n, fit))
     b = lgb.train(params, d, n, init_model=init)
