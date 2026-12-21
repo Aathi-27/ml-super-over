@@ -32,6 +32,38 @@ python3 -m pip install -r requirements.txt
 LightGBM 4.x, CatBoost, XGBoost, scikit-learn, torch (CPU), pandas, pyarrow,
 numpy. One CPU is enough; the full run below takes fifteen to twenty minutes.
 
+## The best uploaded file, exactly (0.4396)
+
+The best upload is the same ensemble as below with the residual matchup features
+added to the tree. Two extra stages come before the tree, and the tree is trained
+by `train_full.py` rather than by `mso.py` because it needs the extra columns.
+
+```bash
+# 0a. residual matchup features for the training rows (expanding by match order,
+#     so a row only ever sees earlier matches) and for the test rows (all of it)
+python3 resid.py --split train --data data/real --out out/resid_train.parquet
+python3 resid.py --split test  --data data/real --out out/resid_test.parquet
+
+# 0b. the tree on those features: 300 rounds, same config, same 80/80/80/60 chunks
+python3 train_full.py --work out/f --resid-train out/resid_train.parquet \
+    --resid-test out/resid_test.parquet --rounds 300 --tag residfull
+
+# then the two nets and the blend, exactly as in the section below, with
+# --tree-tag residfull and --multipliers rule_2025.json
+python3 blend_submit.py --work out/f --tree-tag residfull \
+    --nets nnS1:0.15 nnS2:0.25 --tree-weight 0.60 \
+    --multipliers rule_2025.json --out submission.csv
+```
+
+`rule_2025.json` holds the per-class rule fitted on the whole 2025 season. It is
+fitted in-sample on the season it is measured on, so it is a choice rather than a
+validated improvement; the 2024-fitted rule is the validated alternative and is
+about 0.001 lower on the 2025 referee. The public board put this file at 0.4396.
+
+An out-of-fold-by-match variant of the residual features scored 0.0042 better on
+the 2025 referee but 0.0046 worse on the public board, which is inside one public
+standard deviation of 0.006. It is not used here.
+
 ## The uploaded file, exactly
 
 The submitted file is an ensemble of one LightGBM model and two small neural

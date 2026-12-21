@@ -1,0 +1,13 @@
+{
+ "multipliers": {
+  "dot": 1.53,
+  "single": 1.8,
+  "double": 1.02,
+  "four": 1.2,
+  "six": 1.02,
+  "wicket": 0.714,
+  "extra": 0.85
+ },
+ "fitted_on": "full 2025 season: probabilities from the residual tree trained on 2022-24, rule tuned on all 2025 rows by multiplicative grid search to maximise macro-F1",
+ "note": "In-sample on 2025. The 2024-fitted rule (dot 1.8, single 1.8, double 1.2, four 1.2, six 1.2, wicket 0.85, extra 0.84) is the validated alternative."
+}

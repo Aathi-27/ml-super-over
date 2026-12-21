@@ -32,6 +32,8 @@ def main():
     ap.add_argument("--nets", nargs="*", default=[], help="tag:weight pairs")
     ap.add_argument("--tree-weight", type=float, default=1.0)
     ap.add_argument("--multipliers", required=True)
+    ap.add_argument("--resid-test", default=None,
+                    help="residual feature parquet for the test rows (needed for the residual tree)")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     import lightgbm as lgb
@@ -40,6 +42,11 @@ def main():
     feats = meta["features"]
     b = lgb.Booster(model_file=f"{a.work}/model_{a.tree_tag}/model.txt")
     X = pd.read_parquet(f"{a.work}/Xtest.parquet")[feats]
+    if a.resid_test:
+        R = pd.read_parquet(a.resid_test)
+        rcols = [c for c in R.columns if c != "id"]
+        X = pd.concat([X.reset_index(drop=True), R[rcols].reset_index(drop=True)], axis=1)
+        feats = feats + rcols
     P = a.tree_weight * b.predict(X)
     total = a.tree_weight
     for spec in a.nets:
